@@ -195,11 +195,22 @@ impl<'a> ConvertContext<'a> {
             level
         };
 
-        // テキストから既存の番号部分を除去（effective_level のフォーマットで検出）
         let plain_text: String = content.iter().map(|i| i.to_plain_text()).collect();
-        let display_text = self
-            .heading_mgr
-            .strip_number(effective_level, plain_text.trim());
+        let depth = self.config.numbering.heading_numbering_depth;
+
+        // この見出しを自動採番するか。h1_title の H1 はタイトル扱いで常に採番しない。
+        let numbering_enabled = self.config.numbering.heading_numbering
+            && level <= depth
+            && !(h1_title && level == 1);
+
+        // 自動採番する場合のみ、原稿に手書きされた番号を除去する。
+        // 採番しない場合は手書き番号をそのまま残す（除去すると番号が消えてしまう）。
+        let display_text = if numbering_enabled {
+            self.heading_mgr
+                .strip_number(effective_level, plain_text.trim())
+        } else {
+            plain_text.trim().to_string()
+        };
 
         // スタイル ID: 見出し1="1", 見出し2="2", ...
         let style_id = level.to_string();
@@ -212,8 +223,6 @@ impl<'a> ConvertContext<'a> {
             .saturating_sub(display_text.chars().count());
         let render_content = strip_prefix_from_inlines(content, prefix_chars);
 
-        let depth = self.config.numbering.heading_numbering_depth;
-
         if h1_title && level == 1 {
             // H1 はタイトルとして番号なしで出力
             let mut para = Paragraph::new();
@@ -223,9 +232,6 @@ impl<'a> ConvertContext<'a> {
             let para = para.style(&style_id).keep_next(true);
             return docx.add_paragraph(para);
         }
-
-        // heading_numbering が無効、または heading_numbering_depth を超えるレベルは採番しない
-        let numbering_enabled = self.config.numbering.heading_numbering && level <= depth;
 
         if numbering_enabled {
             // heading_mgr のカウンタを effective_level で進める
@@ -269,7 +275,15 @@ impl<'a> ConvertContext<'a> {
 
             docx.add_paragraph(para)
         } else {
-            // 採番なし: スタイルのみ適用
+            // 採番なし: スタイルのみ適用。
+            // ただし図表の chapter モード採番のため、章番号だけは追跡する
+            // （見出しの自動採番が無効でも 図2.1 / 表2.1 を正しく出せるようにする）。
+            let is_chapter_heading = if h1_title { level == 2 } else { level == 1 };
+            if is_chapter_heading {
+                self.chapter_number += 1;
+                self.figure_in_chapter = 0;
+                self.table_in_chapter = 0;
+            }
             let mut para = Paragraph::new();
             for inline in &render_content {
                 para = self.add_inline_to_heading(para, inline, false);
@@ -622,52 +636,58 @@ impl<'a> ConvertContext<'a> {
         rows: &[Vec<Vec<Inline>>],
         alignments: &[crate::ir::Alignment],
     ) -> Docx {
-        // 表番号キャプション
-        let caption_fonts = RunFonts::new()
-            .ascii(&self.config.fonts.heading_en)
-            .hi_ansi(&self.config.fonts.heading_en)
-            .east_asia(&self.config.fonts.heading_ja)
-            .cs(&self.config.fonts.heading_en);
-        let body_size = styles::pt_to_half_point(self.config.sizes.body);
+        // 表番号キャプション（table_numbering が有効な場合のみ出力）
+        let docx = if self.config.numbering.table_numbering {
+            let caption_fonts = RunFonts::new()
+                .ascii(&self.config.fonts.heading_en)
+                .hi_ansi(&self.config.fonts.heading_en)
+                .east_asia(&self.config.fonts.heading_ja)
+                .cs(&self.config.fonts.heading_en);
+            let body_size = styles::pt_to_half_point(self.config.sizes.body);
 
-        let table_number = self.next_table_number();
+            let table_number = self.next_table_number();
 
-        let caption_para = match self.config.numbering.table_format.as_str() {
-            "chapter" => {
-                // 章番号モード: "表X.Y" をプレーンテキストで生成
-                let label_run = Run::new()
-                    .add_text(format!("表{}", table_number))
-                    .size(body_size)
-                    .bold()
-                    .fonts(caption_fonts);
-                Paragraph::new()
-                    .add_run(label_run)
-                    .align(AlignmentType::Center)
-            }
-            _ => {
-                // 連番モード: Word SEQ フィールドを使用
-                let label_run = Run::new()
-                    .add_text("表")
-                    .size(body_size)
-                    .bold()
-                    .fonts(caption_fonts.clone());
-                let seq_run = Run::new()
-                    .add_field_char(FieldCharType::Begin, true)
-                    .add_instr_text(InstrText::Unsupported(" SEQ Table \\* ARABIC ".to_string()))
-                    .add_field_char(FieldCharType::Separate, false)
-                    .add_text(&table_number)
-                    .add_field_char(FieldCharType::End, false)
-                    .size(body_size)
-                    .bold()
-                    .fonts(caption_fonts);
-                Paragraph::new()
-                    .add_run(label_run)
-                    .add_run(seq_run)
-                    .align(AlignmentType::Center)
-            }
+            let caption_para = match self.config.numbering.table_format.as_str() {
+                "chapter" => {
+                    // 章番号モード: "表X.Y" をプレーンテキストで生成
+                    let label_run = Run::new()
+                        .add_text(format!("表{}", table_number))
+                        .size(body_size)
+                        .bold()
+                        .fonts(caption_fonts);
+                    Paragraph::new()
+                        .add_run(label_run)
+                        .align(AlignmentType::Center)
+                }
+                _ => {
+                    // 連番モード: Word SEQ フィールドを使用
+                    let label_run = Run::new()
+                        .add_text("表")
+                        .size(body_size)
+                        .bold()
+                        .fonts(caption_fonts.clone());
+                    let seq_run = Run::new()
+                        .add_field_char(FieldCharType::Begin, true)
+                        .add_instr_text(InstrText::Unsupported(
+                            " SEQ Table \\* ARABIC ".to_string(),
+                        ))
+                        .add_field_char(FieldCharType::Separate, false)
+                        .add_text(&table_number)
+                        .add_field_char(FieldCharType::End, false)
+                        .size(body_size)
+                        .bold()
+                        .fonts(caption_fonts);
+                    Paragraph::new()
+                        .add_run(label_run)
+                        .add_run(seq_run)
+                        .align(AlignmentType::Center)
+                }
+            };
+
+            docx.add_paragraph(caption_para)
+        } else {
+            docx
         };
-
-        let docx = docx.add_paragraph(caption_para);
         let column_count = headers
             .len()
             .max(rows.iter().map(|row| row.len()).max().unwrap_or(0));
@@ -840,7 +860,11 @@ impl<'a> ConvertContext<'a> {
             .align(AlignmentType::Center);
 
         let docx = docx.add_paragraph(image_para);
-        self.add_figure_caption(docx, alt)
+        if self.config.numbering.figure_numbering {
+            self.add_figure_caption(docx, alt)
+        } else {
+            docx
+        }
     }
 
     /// 図番号キャプションを追加する共通メソッド
